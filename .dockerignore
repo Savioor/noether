@@ -1,0 +1,13 @@
+**
+!pyproject.toml
+!src/
+!src/noether/
+!src/noether/*.py
+!herdr-plugin.toml
+!tests/
+!tests/Dockerfile
+!tests/fetch_mnist.py
+!tests/check.py
+!tests/prompt.md
+!tests/run-herdr.sh
+!tests/opencode.json
