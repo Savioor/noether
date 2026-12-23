@@ -8,9 +8,11 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
-from filelock import FileLock, Timeout
+from filelock import FileLock
 
+from noether.herdr_startup import scheduler_running, start_scheduler
 from noether.queue import Experiment, Json
+from noether.states import AgentState
 
 WORKSPACE_LABEL = "experiments"
 STARTUP_TIMEOUT_SECONDS = 300
@@ -146,9 +148,9 @@ def start_agent(pane_id: str) -> None:
             "wait",
             pane_id,
             "--until",
-            "idle",
+            AgentState.IDLE,
             "--until",
-            "blocked",
+            AgentState.BLOCKED,
             "--timeout",
             str(remaining_ms),
             timeout=remaining_ms / 1000 + 5,
@@ -205,28 +207,31 @@ class AgentRuntime:
         """Start the agent associated with the supplied session."""
         start_agent(session["pane_id"])
 
-    def status(self, session: Json) -> str:
+    def status(self, session: Json) -> AgentState:
         """Report the session's state while checking its terminal identity."""
         pane_id = session["pane_id"]
         try:
             pane = call("pane", "get", pane_id)["pane"]
             if pane.get("terminal_id") != session["terminal_id"]:
-                return "gone"
+                return AgentState.GONE
         except HerdrError as error:
-            return "gone" if error.code == "pane_not_found" else "unknown"
+            return AgentState.GONE if error.code == "pane_not_found" else AgentState.UNKNOWN
         try:
             agent = call("agent", "get", pane_id)["agent"]
             if agent.get("terminal_id") != session["terminal_id"]:
-                return "gone"
-            return str(agent.get("agent_status", "unknown"))
+                return AgentState.GONE
+            try:
+                return AgentState(agent.get("agent_status", AgentState.UNKNOWN))
+            except ValueError:
+                return AgentState.UNKNOWN
         except HerdrError as error:
             return (
                 self._shell_status(pane_id)
                 if error.code in ("agent_not_running", "agent_not_found")
-                else "unknown"
+                else AgentState.UNKNOWN
             )
 
-    def _shell_status(self, pane_id: str) -> str:
+    def _shell_status(self, pane_id: str) -> AgentState:
         """Determine whether the identified pane contains an idle shell."""
         try:
             info = call("pane", "process-info", "--pane", pane_id)["process_info"]
@@ -234,10 +239,10 @@ class AgentRuntime:
                 info.get("shell_pid")
                 and info.get("foreground_process_group_id") == info["shell_pid"]
             ):
-                return "shell"
+                return AgentState.SHELL
         except HerdrError:
             pass
-        return "unknown"
+        return AgentState.UNKNOWN
 
     def prompt(self, session: Json, prompt: str) -> None:
         """Deliver the supplied prompt to the session's agent."""
@@ -248,55 +253,6 @@ class AgentRuntime:
         call("agent", "send-keys", session["pane_id"], "esc")
 
 
-def scheduler_running(home: Path) -> bool:
-    """Check whether the scheduler for the state directory holds its singleton lock."""
-    try:
-        with FileLock(str(home / "scheduler.lock"), timeout=0):
-            return False
-    except Timeout:
-        return True
-
-
 def ensure_scheduler(home: Path) -> None:
-    """Start a singleton scheduler in Herdr without changing the user's focus."""
-    home.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(home / "launch.lock"), timeout=40):
-        if scheduler_running(home):
-            return
-        label = "noether scheduler"
-        environment = ["--env", f"NOETHER_HOME={home}"]
-        for item in call("workspace", "list")["workspaces"]:
-            if item.get("label") == label:
-                created = call(
-                    "tab",
-                    "create",
-                    "--workspace",
-                    item["workspace_id"],
-                    "--cwd",
-                    str(home),
-                    "--label",
-                    "scheduler",
-                    "--no-focus",
-                    *environment,
-                )
-                break
-        else:
-            created = call(
-                "workspace",
-                "create",
-                "--cwd",
-                str(home),
-                "--label",
-                label,
-                "--no-focus",
-                *environment,
-            )
-        pane_id = created["root_pane"]["pane_id"]
-        call("pane", "rename", pane_id, "scheduler")
-        call("pane", "run", pane_id, "noether scheduler run")
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if scheduler_running(home):
-                return
-            time.sleep(0.2)
-        raise RuntimeError("Noether scheduler did not start; the queued work is preserved.")
+    """Ensure the shared scheduler is running in Herdr while preserving workspace focus."""
+    start_scheduler(home, call, scheduler_running)

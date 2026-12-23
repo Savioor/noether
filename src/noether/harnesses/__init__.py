@@ -11,6 +11,11 @@ class HarnessError(RuntimeError):
 
 @dataclass(frozen=True)
 class Harness:
+    """Common configuration and command contract for a research agent harness.
+
+    Agent kwargs map option names to values accepted by the harness's CLI.
+    """
+
     kind: ClassVar[str]
     agent_kwargs: dict[str, object] = field(default_factory=dict)
 

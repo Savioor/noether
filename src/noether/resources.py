@@ -7,11 +7,21 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Protocol, cast
 
 from noether.queue import Json, Queue, Task, dumps
+from noether.states import Health
 
-Health = Literal["healthy", "lost", "unknown"]
+__all__ = [
+    "Health",
+    "ResourceProvider",
+    "Resources",
+    "Sessions",
+    "Settings",
+    "load_provider",
+    "load_settings",
+    "noether_home",
+]
 
 
 class ResourceProvider(Protocol):
@@ -21,7 +31,7 @@ class ResourceProvider(Protocol):
     def reserve(self, identity: str, requirement: Json) -> Json | None:
         """Reserve by durable identity and return a JSON handle, or None if unavailable."""
 
-    def health(self, identity: str, handle: Json) -> Health:
+    def health(self, identity: str, handle: Json) -> Health | str:
         """Report whether the identified resource allocation is healthy, lost or unknown."""
         ...
 
@@ -31,6 +41,12 @@ class ResourceProvider(Protocol):
 
 @dataclass(frozen=True)
 class Settings:
+    """Global scheduler capacity, timing and resource provider definitions.
+
+    Sessions caps concurrent attempts. Idle and poll intervals are measured in seconds.
+    Providers map resource names to plugin configuration.
+    """
+
     sessions: int = 1
     idle_seconds: float = 30
     poll_seconds: float = 1
@@ -97,7 +113,9 @@ class Sessions:
 
     def used(self) -> int:
         """Count currently unreleased session slot allocations."""
-        return sum(allocation.resource == "sessions" for allocation in self.queue.allocations())
+        return sum(
+            allocation.resource == "sessions" for allocation in self.queue.attempts.allocations()
+        )
 
     def available(self, requirement: Json) -> str | None:
         """Return a waiting reason when the session pool has no available slot."""
@@ -110,7 +128,7 @@ class Sessions:
 
     def health(self, identity: str, handle: Json) -> Health:
         """Report a built-in session allocation as healthy."""
-        return "healthy"
+        return Health.HEALTHY
 
     def release(self, identity: str, handle: Json | None) -> None:
         """Release the logical capacity through the queue's allocation lifecycle."""
@@ -152,8 +170,8 @@ class Resources:
 
     def waiting(self, task: Task) -> str | None:
         """Check all task requirements and return the first resource waiting reason."""
-        allocations = self.queue.allocations()
-        for resource, requirement in task.spec.requirements().items():
+        allocations = self.queue.attempts.allocations()
+        for resource, requirement in task.spec.resources.items():
             definition = self.definition(resource)
             if definition is None:
                 return f"Resource provider {resource} is not registered."
@@ -171,28 +189,28 @@ class Resources:
 
     def reserve(self, task: Task) -> str | None:
         """Record and reserve each requirement, returning a failure reason if any fails."""
-        for resource, requirement in task.spec.requirements().items():
+        for resource, requirement in task.spec.resources.items():
             definition = self.definition(resource)
             if definition is None:
                 return f"Resource provider {resource} is not registered."
-            allocation = self.queue.allocate_intent(task, resource, definition)
+            allocation = self.queue.attempts.allocate_intent(task, resource, definition)
             try:
                 handle = self.provider(resource, definition).reserve(allocation.id, requirement)
                 if handle is not None and not isinstance(handle, dict):
                     raise ValueError("Allocation handle must be a JSON object.")
                 if handle is not None:
-                    self.queue.handle(allocation, handle)
+                    self.queue.attempts.handle(allocation, handle)
             except Exception as error:
                 return f"Resource {resource} reservation failed: {error}"
             if handle is None:
-                self.queue.released(allocation)
+                self.queue.attempts.released(allocation)
                 return f"Resource {resource} became unavailable."
         return None
 
     def health(self, task: Task) -> tuple[Health, str | None]:
         """Check the task's allocations and return their aggregate health and reason."""
         uncertain = None
-        for allocation in self.queue.allocations(task):
+        for allocation in self.queue.attempts.allocations(task):
             if allocation.handle is None:
                 uncertain = f"Resource {allocation.resource} reservation is uncertain."
                 continue
@@ -203,28 +221,28 @@ class Resources:
             except Exception as error:
                 uncertain = f"Resource {allocation.resource} health check failed: {error}"
                 continue
-            if state == "lost":
-                return "lost", f"Resource {allocation.resource} allocation was lost."
-            if state != "healthy":
+            if state == Health.LOST:
+                return Health.LOST, f"Resource {allocation.resource} allocation was lost."
+            if state != Health.HEALTHY:
                 uncertain = f"Resource {allocation.resource} allocation health is unknown."
-        return ("unknown", uncertain) if uncertain else ("healthy", None)
+        return (Health.UNKNOWN, uncertain) if uncertain else (Health.HEALTHY, None)
 
     def release(self, task: Task) -> str | None:
         # Reverse reservation order keeps the session slot until other resources are released.
         """Release task allocations in reverse order, returning any failure reason."""
-        for allocation in self.queue.allocations(task):
+        for allocation in self.queue.attempts.allocations(task):
             try:
                 self.provider(allocation.resource, allocation.definition).release(
                     allocation.id, allocation.handle
                 )
             except Exception as error:
                 return f"Resource {allocation.resource} release failed: {error}"
-            self.queue.released(allocation)
+            self.queue.attempts.released(allocation)
         return None
 
     def list(self) -> list[Json]:
         """Return registered resource names, allocation counts and session capacity."""
-        allocations = self.queue.allocations()
+        allocations = self.queue.attempts.allocations()
         names = dict.fromkeys(
             ("sessions", *self.settings.providers, *(item.resource for item in allocations))
         )

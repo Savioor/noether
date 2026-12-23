@@ -15,6 +15,7 @@ from filelock import FileLock
 from noether.agents import generate_slug, load_config
 from noether.queue import Experiment as ExperimentRecord
 from noether.queue import Json, Queue, Task, TaskSpec
+from noether.states import LaunchStatus
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 DATED = re.compile(r"\d{4}-\d{2}-\d{2}-")
@@ -52,6 +53,8 @@ def dated_name(name: str, *, generated: bool) -> str:
 
 @dataclass(frozen=True)
 class Experiment:
+    """Reserved name and researcher-facing and internal directories for an experiment."""
+
     name: str
     public_dir: Path
     private_dir: Path
@@ -128,7 +131,7 @@ def write_metadata(path: Path, metadata: Json) -> None:
 
 def update_launch(
     experiment: ExperimentRecord,
-    status: str,
+    status: LaunchStatus,
     *,
     session: Json | None = None,
     error: str | None = None,
@@ -215,7 +218,7 @@ def run(
             "agent": config.kind,
             "model": config.agent_kwargs.get("model"),
             "created_at": datetime.now().astimezone().isoformat(),
-            "launch": "queued",
+            "launch": LaunchStatus.QUEUED,
         },
     )
     try:
@@ -236,7 +239,7 @@ def run(
         )
         registered, task = queue.register(project, experiment.name, description, priority, spec)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-        write_metadata(metadata_path, {"launch": "failed", "error": str(error)})
+        write_metadata(metadata_path, {"launch": LaunchStatus.FAILED, "error": str(error)})
         raise
     write_metadata(metadata_path, {"experiment_id": registered.id, "initial_task_id": task.id})
     return experiment.name

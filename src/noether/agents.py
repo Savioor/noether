@@ -29,7 +29,7 @@ def load_config(project: Path) -> Harness:
         raise ValueError("noether.toml requires an [agent] table.")
     kind = config.pop("kind", None)
     if not isinstance(kind, str) or kind not in HARNESSES:
-        raise ValueError("Set agent.kind to opencode, claude or codex in noether.toml.")
+        raise ValueError(f"Set agent.kind to one of {', '.join(HARNESSES.keys())} in noether.toml.")
     agent_kwargs = config.pop("agent_kwargs", {})
     if not isinstance(agent_kwargs, dict):
         raise ValueError("agent.agent_kwargs must be a configuration table.")

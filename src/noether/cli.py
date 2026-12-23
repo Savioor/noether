@@ -16,6 +16,7 @@ from noether import experiment, herdr, scheduler
 from noether.agents import launch_agent, load_config
 from noether.queue import Queue, TaskSpec
 from noether.resources import Resources, load_settings, noether_home
+from noether.states import TaskSignal
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 experiments = typer.Typer(no_args_is_help=True, help="Conduct a research experiment")
@@ -147,7 +148,7 @@ def signal_task(
     """Send the selected outcome or status signal to a task's active attempt."""
     assert ctx.info_name is not None
     with _queue() as queue:
-        queue.signal(id, attempt, ctx.info_name, message)
+        queue.signal(id, attempt, TaskSignal(ctx.info_name), message)
 
 
 @resources.command("list")
