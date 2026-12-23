@@ -1,15 +1,20 @@
-"""Prepare an experiment record and hand its research question to Herdr."""
+"""Prepare experiment records and compose task-specific research prompts."""
 
 import itertools
 import json
 import re
-import subprocess
+import sqlite3
+import sys
+import tomllib
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from noether import herdr
-from noether.agents import AgentConfig, generate_slug, load_config
+from filelock import FileLock
+
+from noether.agents import generate_slug, load_config
+from noether.queue import Experiment as ExperimentRecord
+from noether.queue import Json, Queue, Task, TaskSpec
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 DATED = re.compile(r"\d{4}-\d{2}-\d{2}-")
@@ -72,7 +77,7 @@ def reserve(project: Path, name: str, *, generated: bool) -> Experiment:
 
 def research_prompt(name: str, description: str) -> str:
     return f"""You are the research agent for Noether experiment {name}.
-Conduct the experiment end to end in the current research repository.
+Work within the experiment's assigned task in the current research repository.
 The researcher can steer you through Herdr.
 
 Research description:
@@ -98,58 +103,131 @@ Analyze effect sizes, uncertainty, error patterns and limitations where relevant
 Draw conclusions at the strength and scope supported by the evidence. If the evidence
 is insufficient or you are blocked, report useful partial findings and what remains.
 
-Write the final Markdown report to noether/{name}/report.md and supporting results
+The final reporting task writes the Markdown report to noether/{name}/report.md and supporting results
 to noether/{name}/results/. Preserve plans, decisions and revisions under
 .noether/{name}/ so another research agent can resume. Explain how to reproduce the
 results. Reserve time for analysis and reporting when a budget is supplied.
-Continue independently unless a decision genuinely requires the researcher.
+Continue within your assigned task unless a decision genuinely requires the researcher.
 """
 
 
-def write_metadata(path: Path, metadata: dict[str, str | None]) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+def write_metadata(path: Path, metadata: Json) -> None:
+    with FileLock(str(path.with_suffix(".lock")), timeout=30):
+        existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        existing.update(metadata)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
 
 
-def _deliver(project: Path, experiment: Experiment, description: str, config: AgentConfig) -> None:
-    metadata: dict[str, str | None] = {
-        "name": experiment.name,
-        "agent": config.kind,
-        "model": config.model,
-        "created_at": datetime.now().astimezone().isoformat(),
-        "launch": "preparing",
-    }
-    metadata_path = experiment.private / "metadata.json"
-    try:
-        (experiment.private / "description.md").write_text(description, encoding="utf-8")
-        write_metadata(metadata_path, metadata)
-        experiment.public.mkdir()
-        (experiment.public / "results").mkdir()
-        workspace_id, created = herdr.workspace(project)
-        metadata["workspace_id"] = workspace_id
-        write_metadata(metadata_path, metadata)
-        tab_id, pane_id = herdr.experiment_tab(project, experiment.name, workspace_id, created)
-        metadata.update(tab_id=tab_id, pane_id=pane_id)
-        write_metadata(metadata_path, metadata)
-        herdr.call("tab", "rename", tab_id, experiment.name)
-        herdr.call("pane", "rename", pane_id, experiment.name)
-        herdr.start_agent(pane_id)
-        herdr.call("agent", "prompt", pane_id, research_prompt(experiment.name, description))
-        metadata["launch"] = "prompted"
-        write_metadata(metadata_path, metadata)
-    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        metadata["launch"] = "failed"
-        metadata["error"] = str(error)
-        write_metadata(metadata_path, metadata)
-        raise
+def update_launch(
+    experiment: ExperimentRecord,
+    status: str,
+    *,
+    session: Json | None = None,
+    error: str | None = None,
+) -> None:
+    path = experiment.project / ".noether" / experiment.name / "metadata.json"
+    if path.exists():
+        try:
+            write_metadata(
+                path,
+                {
+                    "launch": status,
+                    "experiment_id": experiment.id,
+                    "error": error,
+                    **(session or {}),
+                },
+            )
+        except (OSError, ValueError) as failure:
+            print(
+                f"Could not update experiment launch metadata: {failure}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
-def run(project: Path, name: str | None, description_arg: str) -> str:
+def task_prompt(
+    experiment: ExperimentRecord, task: Task, allocations: Json, dependencies: list[Task]
+) -> str:
+    prerequisite_results = [
+        {
+            "id": item.id,
+            "title": item.spec.title,
+            "outputs": item.spec.outputs,
+            "result": item.reason,
+        }
+        for item in dependencies
+    ]
+    return f"""{research_prompt(experiment.name, experiment.description)}
+Experiment ID: {experiment.id}
+Task ID: {task.id}
+Attempt: {task.number}
+Task title: {task.spec.title}
+Task instructions: {task.spec.prompt}
+Prerequisite task results: {json.dumps(prerequisite_results)}
+Allocated resources: {json.dumps(allocations)}
+Expected output paths (relative to the research repository): {json.dumps(task.spec.outputs)}
+
+Use `noether task list --experiment {experiment.id}` to inspect the task graph and
+`noether resource list` to inspect registered resources. Add dependent tasks through
+`noether task add --experiment {experiment.id} --spec <JSON file>`. The JSON object
+has title, prompt, dependencies (task IDs), resources (provider-name to requirement
+object), and outputs (project-relative paths). Every task gets one session slot.
+Enqueue successor tasks before signalling completion of this task. Let the scheduler
+dispatch them when their prerequisites and resource requirements are satisfied.
+
+After producing and checking this task's expected results, signal completion with
+`noether task complete {task.id} --attempt {task.number} --message "result summary"`.
+Use `noether task fail {task.id} --attempt {task.number} --message "reason"` for failure
+or `noether task block {task.id} --attempt {task.number} --message "blocker"` if intervention
+is required. Return control to Noether after signalling the outcome.
+"""
+
+
+def run(
+    project: Path, name: str | None, description_arg: str, queue: Queue, *, priority: int = 0
+) -> str:
     config = load_config(project)
     description = read_description(project, description_arg)
     generated = name is None
     slug = generate_slug(project, config, description) if name is None else name
+    with (project / "noether.toml").open("rb") as source:
+        initial = tomllib.load(source).get("initial_task", {})
+    if not isinstance(initial, dict):
+        raise ValueError("initial_task must be a configuration table.")
+    resources = initial.get("resources", {})
     experiment = reserve(project, dated_name(slug, generated=generated), generated=generated)
-    _deliver(project, experiment, description, config)
+    metadata_path = experiment.private / "metadata.json"
+    write_metadata(
+        metadata_path,
+        {
+            "name": experiment.name,
+            "agent": config.kind,
+            "model": config.model,
+            "created_at": datetime.now().astimezone().isoformat(),
+            "launch": "queued",
+        },
+    )
+    try:
+        (experiment.private / "description.md").write_text(description, encoding="utf-8")
+        experiment.public.mkdir()
+        (experiment.public / "results").mkdir()
+        plan = f".noether/{experiment.name}/plan.md"
+        spec = TaskSpec.parse(
+            {
+                "title": "Refine experiment",
+                "prompt": f"Refine the research question and record the design and plan in {plan}. "
+                "Enqueue the dependent tasks needed to complete the experiment, including its report. "
+                "Choose their resource requirements and completion outputs. Use the registered "
+                "resources and any researcher-specified requirements. Adapt the tasks to existing evidence.",
+                "resources": resources,
+                "outputs": [plan],
+            }
+        )
+        registered, task = queue.register(project, experiment.name, description, priority, spec)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+        write_metadata(metadata_path, {"launch": "failed", "error": str(error)})
+        raise
+    write_metadata(metadata_path, {"experiment_id": registered.id, "initial_task_id": task.id})
     return experiment.name

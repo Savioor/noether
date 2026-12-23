@@ -37,6 +37,7 @@ if [[ ${2:-} != execute ]]; then
     [[ -z $(find "$results" -mindepth 1 -print -quit) ]] || fail 'RESULTS_DIR must be empty for a new test'
 
     export RUN_TIMEOUT_SECONDS="$budget"
+    export NOETHER_HOME="$results/.scheduler"
     stage starting
     seconds=$SECONDS
     rc=0
@@ -103,6 +104,9 @@ else
     name=$(noether experiment run --desc "$work/reference-question.md")
 fi
 record=$results/.noether/$name/metadata.json
+until jq -e '.launch == "prompted"' "$record" >/dev/null; do
+    sleep 1
+done
 pane=$(jq -er '.pane_id' "$record")
 workspace=$(jq -er '.workspace_id' "$record")
 output=$results/noether/$name
@@ -120,10 +124,12 @@ else
     stage experiment
     # A transient idle state does not establish that the experiment is complete.
     # Keep the agent available for manual steering until its evidence exists or the outer deadline expires.
-    until RESULTS_DIR="$output/results" python "$suite/check.py" --report "$output/report.md" > "$results/check-progress.txt"; do
-        herdr agent get "$pane" > "$results/herdr-active.json"
+    until RESULTS_DIR="$output/results" python "$suite/check.py" --report "$output/report.md" > "$results/check-progress.txt" \
+        && noether experiment get "$name" | jq -e '.state == "completed"' >/dev/null; do
+        noether task list --experiment "$name" > "$results/tasks.json"
         sleep 5
     done
+    pane=$(jq -er '.pane_id' "$record")
     herdr agent wait "$pane" --until idle --until done > "$results/herdr-settled.json"
     stage check
     RESULTS_DIR="$output/results" python "$suite/check.py" --report "$output/report.md"

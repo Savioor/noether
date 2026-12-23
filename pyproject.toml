@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "noether-research"
-version = "0.0.1"
+version = "0.0.2"
 description = "A Herdr plugin for reproducible machine learning experiments"
 requires-python = ">=3.11"
 dependencies = ["filelock>=3.16", "python-dotenv>=1.0"]

@@ -4,13 +4,22 @@ import json
 import os
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
+
+from noether.queue import Experiment, Json
 
 WORKSPACE_LABEL = "experiments"
 STARTUP_TIMEOUT_SECONDS = 300
+
+
+class HerdrError(RuntimeError):
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def call(*args: str, timeout: float = 30) -> dict[str, Any]:
@@ -25,8 +34,11 @@ def call(*args: str, timeout: float = 30) -> dict[str, Any]:
     if result.returncode:
         # Do not include agent prompts or environment values in errors.
         operation = " ".join(args[:2])
-        raise RuntimeError(
-            f"Herdr {operation} failed (exit {result.returncode}): {result.stderr.strip()}"
+        code = None
+        with suppress(ValueError, AttributeError):
+            code = json.loads(result.stderr).get("error", {}).get("code")
+        raise HerdrError(
+            f"Herdr {operation} failed (exit {result.returncode}): {result.stderr.strip()}", code
         )
     if not result.stdout.strip():
         return {}
@@ -43,7 +55,12 @@ def _matches_project(workspace: dict[str, Any], project: Path) -> bool:
     return any(pane.get("cwd") and Path(pane["cwd"]).resolve() == project for pane in panes)
 
 
-def workspace(project: Path) -> tuple[str, dict[str, Any] | None]:
+def _home_env() -> list[str]:
+    home = os.environ.get("NOETHER_HOME")
+    return ["--env", f"NOETHER_HOME={home}"] if home else []
+
+
+def workspace(project: Path, *, focus: bool = True) -> tuple[str, dict[str, Any] | None]:
     """Find or create the project's experiment workspace, serializing creation."""
     state_dir = project / ".noether"
     state_dir.mkdir(exist_ok=True)
@@ -51,16 +68,29 @@ def workspace(project: Path) -> tuple[str, dict[str, Any] | None]:
         for item in call("workspace", "list")["workspaces"]:
             if _matches_project(item, project):
                 workspace_id = cast(str, item["workspace_id"])
-                call("workspace", "focus", workspace_id)
+                if focus:
+                    call("workspace", "focus", workspace_id)
                 return workspace_id, None
         created = call(
-            "workspace", "create", "--cwd", str(project), "--label", WORKSPACE_LABEL, "--focus"
+            "workspace",
+            "create",
+            "--cwd",
+            str(project),
+            "--label",
+            WORKSPACE_LABEL,
+            "--focus" if focus else "--no-focus",
+            *_home_env(),
         )
         return cast(str, created["workspace"]["workspace_id"]), created
 
 
 def experiment_tab(
-    project: Path, name: str, workspace_id: str, created: dict[str, Any] | None
+    project: Path,
+    name: str,
+    workspace_id: str,
+    created: dict[str, Any] | None,
+    *,
+    focus: bool = True,
 ) -> tuple[str, str]:
     if created is None:
         created = call(
@@ -72,7 +102,8 @@ def experiment_tab(
             str(project),
             "--label",
             name,
-            "--focus",
+            "--focus" if focus else "--no-focus",
+            *_home_env(),
         )
     tab_id = cast(str, created["tab"]["tab_id"])
     pane_id = cast(str, created["root_pane"]["pane_id"])
@@ -143,3 +174,115 @@ def action_project() -> Path:
     if not cwd:
         raise ValueError("Herdr could not determine the current project directory.")
     return Path(cwd).resolve()
+
+
+class AgentRuntime:
+    """Herdr-managed agent sessions; terminal identity guards restart reconciliation."""
+
+    def prepare(self, experiment: Experiment) -> Json:
+        workspace_id, created = workspace(experiment.project, focus=False)
+        tab_id, pane_id = experiment_tab(
+            experiment.project, experiment.name, workspace_id, created, focus=False
+        )
+        pane = call("pane", "get", pane_id)["pane"]
+        call("tab", "rename", tab_id, experiment.name)
+        call("pane", "rename", pane_id, experiment.name)
+        return {
+            "workspace_id": workspace_id,
+            "tab_id": tab_id,
+            "pane_id": pane_id,
+            "terminal_id": pane["terminal_id"],
+        }
+
+    def start(self, session: Json) -> None:
+        start_agent(session["pane_id"])
+
+    def status(self, session: Json) -> str:
+        pane_id = session["pane_id"]
+        try:
+            pane = call("pane", "get", pane_id)["pane"]
+            if pane.get("terminal_id") != session["terminal_id"]:
+                return "gone"
+        except HerdrError as error:
+            return "gone" if error.code == "pane_not_found" else "unknown"
+        try:
+            agent = call("agent", "get", pane_id)["agent"]
+            if agent.get("terminal_id") != session["terminal_id"]:
+                return "gone"
+            return str(agent.get("agent_status", "unknown"))
+        except HerdrError as error:
+            return (
+                self._shell_status(pane_id)
+                if error.code in ("agent_not_running", "agent_not_found")
+                else "unknown"
+            )
+
+    def _shell_status(self, pane_id: str) -> str:
+        try:
+            info = call("pane", "process-info", "--pane", pane_id)["process_info"]
+            if (
+                info.get("shell_pid")
+                and info.get("foreground_process_group_id") == info["shell_pid"]
+            ):
+                return "shell"
+        except HerdrError:
+            pass
+        return "unknown"
+
+    def prompt(self, session: Json, prompt: str) -> None:
+        call("agent", "prompt", session["pane_id"], prompt)
+
+    def interrupt(self, session: Json) -> None:
+        call("agent", "send-keys", session["pane_id"], "esc")
+
+
+def scheduler_running(home: Path) -> bool:
+    try:
+        with FileLock(str(home / "scheduler.lock"), timeout=0):
+            return False
+    except Timeout:
+        return True
+
+
+def ensure_scheduler(home: Path) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(home / "launch.lock"), timeout=40):
+        if scheduler_running(home):
+            return
+        label = "noether scheduler"
+        environment = ["--env", f"NOETHER_HOME={home}"]
+        for item in call("workspace", "list")["workspaces"]:
+            if item.get("label") == label:
+                created = call(
+                    "tab",
+                    "create",
+                    "--workspace",
+                    item["workspace_id"],
+                    "--cwd",
+                    str(home),
+                    "--label",
+                    "scheduler",
+                    "--no-focus",
+                    *environment,
+                )
+                break
+        else:
+            created = call(
+                "workspace",
+                "create",
+                "--cwd",
+                str(home),
+                "--label",
+                label,
+                "--no-focus",
+                *environment,
+            )
+        pane_id = created["root_pane"]["pane_id"]
+        call("pane", "rename", pane_id, "scheduler")
+        call("pane", "run", pane_id, "noether scheduler run")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if scheduler_running(home):
+                return
+            time.sleep(0.2)
+        raise RuntimeError("Noether scheduler did not start; the queued work is preserved.")
