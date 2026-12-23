@@ -1,0 +1,15 @@
+{
+  "autoupdate": false,
+  "permission": {
+    "task": "deny",
+    "external_directory": {
+      "*": "deny",
+      "/work": "allow",
+      "/work/**": "allow",
+      "/results": "allow",
+      "/results/**": "allow",
+      "/opt/mnist": "allow",
+      "/opt/mnist/**": "allow"
+    }
+  }
+}

@@ -1,0 +1,1 @@
+"""Noether research experiment launcher."""

@@ -1,0 +1,27 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: Ruff lint
+        entry: uv run ruff check src tests
+        language: system
+        pass_filenames: false
+        types: [python]
+      - id: ruff-format
+        name: Ruff formatting
+        entry: uv run ruff format --check src tests
+        language: system
+        pass_filenames: false
+        types: [python]
+      - id: isort
+        name: isort
+        entry: uv run isort --check-only src tests
+        language: system
+        pass_filenames: false
+        types: [python]
+      - id: mypy
+        name: mypy strict
+        entry: uv run mypy
+        language: system
+        pass_filenames: false
+        types: [python]

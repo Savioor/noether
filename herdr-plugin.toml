@@ -1,0 +1,15 @@
+id = "noether"
+name = "Noether"
+version = "0.0.2"
+min_herdr_version = "0.9.5"
+description = "Conduct machine learning experiments with a supervised research agent"
+platforms = ["linux", "macos", "windows"]
+
+[[actions]]
+id = "experiments"
+title = "Experiments"
+contexts = ["workspace"]
+command = ["noether", "_experiments"]
+
+[[startup]]
+command = ["noether", "_scheduler_startup"]
