@@ -18,11 +18,13 @@ STARTUP_TIMEOUT_SECONDS = 300
 
 class HerdrError(RuntimeError):
     def __init__(self, message: str, code: str | None = None) -> None:
+        """Initialize a Herdr failure with its message and optional machine-readable code."""
         super().__init__(message)
         self.code = code
 
 
 def call(*args: str, timeout: float = 30) -> dict[str, Any]:
+    """Invoke Herdr with the given CLI arguments and return its decoded result."""
     result = subprocess.run(
         [os.environ.get("HERDR_BIN_PATH", "herdr"), *args],
         capture_output=True,
@@ -46,6 +48,7 @@ def call(*args: str, timeout: float = 30) -> dict[str, Any]:
 
 
 def _matches_project(workspace: dict[str, Any], project: Path) -> bool:
+    """Check whether a labeled Herdr workspace belongs to the specified project."""
     if workspace.get("label") != WORKSPACE_LABEL:
         return False
     cwd = workspace.get("cwd")
@@ -56,6 +59,7 @@ def _matches_project(workspace: dict[str, Any], project: Path) -> bool:
 
 
 def _home_env() -> list[str]:
+    """Return CLI environment flags for the configured Noether state directory."""
     home = os.environ.get("NOETHER_HOME")
     return ["--env", f"NOETHER_HOME={home}"] if home else []
 
@@ -92,6 +96,7 @@ def experiment_tab(
     *,
     focus: bool = True,
 ) -> tuple[str, str]:
+    """Return tab and pane IDs, creating a tab for the experiment when needed."""
     if created is None:
         created = call(
             "tab",
@@ -112,6 +117,7 @@ def experiment_tab(
 
 def start_agent(pane_id: str) -> None:
     # The fixed command loads .env inside the pane; secrets never appear in argv.
+    """Launch the configured agent in a pane and wait for it to become ready."""
     call("pane", "run", pane_id, "noether _agent")
     deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
@@ -180,6 +186,7 @@ class AgentRuntime:
     """Herdr-managed agent sessions; terminal identity guards restart reconciliation."""
 
     def prepare(self, experiment: Experiment) -> Json:
+        """Prepare an experiment pane and return persistent session identifiers."""
         workspace_id, created = workspace(experiment.project, focus=False)
         tab_id, pane_id = experiment_tab(
             experiment.project, experiment.name, workspace_id, created, focus=False
@@ -195,9 +202,11 @@ class AgentRuntime:
         }
 
     def start(self, session: Json) -> None:
+        """Start the agent associated with the supplied session."""
         start_agent(session["pane_id"])
 
     def status(self, session: Json) -> str:
+        """Report the session's state while checking its terminal identity."""
         pane_id = session["pane_id"]
         try:
             pane = call("pane", "get", pane_id)["pane"]
@@ -218,6 +227,7 @@ class AgentRuntime:
             )
 
     def _shell_status(self, pane_id: str) -> str:
+        """Determine whether the identified pane contains an idle shell."""
         try:
             info = call("pane", "process-info", "--pane", pane_id)["process_info"]
             if (
@@ -230,13 +240,16 @@ class AgentRuntime:
         return "unknown"
 
     def prompt(self, session: Json, prompt: str) -> None:
+        """Deliver the supplied prompt to the session's agent."""
         call("agent", "prompt", session["pane_id"], prompt)
 
     def interrupt(self, session: Json) -> None:
+        """Send the interruption key to the session's agent."""
         call("agent", "send-keys", session["pane_id"], "esc")
 
 
 def scheduler_running(home: Path) -> bool:
+    """Check whether the scheduler for the state directory holds its singleton lock."""
     try:
         with FileLock(str(home / "scheduler.lock"), timeout=0):
             return False
@@ -245,6 +258,7 @@ def scheduler_running(home: Path) -> bool:
 
 
 def ensure_scheduler(home: Path) -> None:
+    """Start a singleton scheduler in Herdr without changing the user's focus."""
     home.mkdir(parents=True, exist_ok=True)
     with FileLock(str(home / "launch.lock"), timeout=40):
         if scheduler_running(home):

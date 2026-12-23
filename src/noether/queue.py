@@ -24,6 +24,7 @@ class TaskSpec:
 
     @classmethod
     def parse(cls, value: Json) -> "TaskSpec":
+        """Validate a JSON task specification and return its typed representation."""
         if not isinstance(value, dict):
             raise ValueError("Task specification must be a JSON object.")
         unknown = value.keys() - {"title", "prompt", "dependencies", "resources", "outputs"}
@@ -54,6 +55,7 @@ class TaskSpec:
         return cls(title, prompt, list(dict.fromkeys(dependencies)), resources, outputs)
 
     def requirements(self) -> dict[str, Json]:
+        """Return declared resource requirements with the mandatory session slot."""
         return {"sessions": {"count": 1}, **self.resources}
 
 
@@ -102,18 +104,22 @@ class Allocation:
 
 
 def dumps(value: object) -> str:
+    """Serialize a value as stable JSON and reject nonfinite numbers."""
     return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
 def _json(value: str) -> Json:
+    """Decode a persisted JSON object."""
     return cast(Json, json.loads(value))
 
 
 def _optional_json(value: str | None) -> Json | None:
+    """Decode a nullable JSON database field."""
     return _json(value) if value is not None else None
 
 
 def _task(row: sqlite3.Row) -> Task:
+    """Convert a database row into a typed task record."""
     return Task(
         row["id"],
         row["experiment_id"],
@@ -127,6 +133,7 @@ def _task(row: sqlite3.Row) -> Task:
 
 
 def _experiment(row: sqlite3.Row) -> Experiment:
+    """Convert a database row into a typed experiment record."""
     return Experiment(
         row["id"],
         Path(row["project"]),
@@ -165,6 +172,7 @@ CREATE TABLE IF NOT EXISTS allocations (
 
 class Queue:
     def __init__(self, path: Path) -> None:
+        """Open or create the queue database and initialize its transactional schema."""
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -173,10 +181,12 @@ class Queue:
         self.db.executescript(SCHEMA)
 
     def close(self) -> None:
+        """Close the queue's SQLite connection."""
         self.db.close()
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
+        """Manage a write transaction, committing success and rolling back exceptions."""
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -187,6 +197,7 @@ class Queue:
             self.db.commit()
 
     def experiment(self, identity: str, project: Path | None = None) -> Experiment:
+        """Look up an experiment by ID or by name within the supplied project."""
         row = self.db.execute("SELECT * FROM experiments WHERE id = ?", (identity,)).fetchone()
         if row is None and project is not None:
             row = self.db.execute(
@@ -200,6 +211,7 @@ class Queue:
     def register(
         self, project: Path, name: str, description: str, priority: int, spec: TaskSpec
     ) -> tuple[Experiment, Task]:
+        """Atomically register an experiment and its initial task, returning both records."""
         identifier = uuid4().hex
         with self.transaction():
             self.db.execute(
@@ -210,16 +222,19 @@ class Queue:
         return self.experiment(identifier), task
 
     def task(self, identity: str) -> Task:
+        """Return the task identified by its stable ID."""
         row = self.db.execute("SELECT * FROM tasks WHERE id = ?", (identity,)).fetchone()
         if row is None:
             raise ValueError(f"Unknown task: {identity}")
         return _task(row)
 
     def tasks(self, experiment_id: str | None = None) -> list[Task]:
+        """Return tasks in queue order, optionally filtered by experiment ID."""
         query = "SELECT * FROM tasks WHERE (? IS NULL OR experiment_id = ?) ORDER BY sequence"
         return [_task(row) for row in self.db.execute(query, (experiment_id, experiment_id))]
 
     def queued(self) -> list[Task]:
+        """Return queued tasks in descending experiment priority and arrival order."""
         return [
             _task(row)
             for row in self.db.execute(
@@ -229,6 +244,7 @@ class Queue:
         ]
 
     def active(self) -> list[Task]:
+        """Return tasks that are dispatching, running or blocked."""
         return [
             _task(row)
             for row in self.db.execute(
@@ -237,6 +253,7 @@ class Queue:
         ]
 
     def _dependencies(self, experiment_id: str, task_id: str, spec: TaskSpec) -> None:
+        """Validate that task dependencies stay within the experiment and are acyclic."""
         remaining = list(spec.dependencies)
         seen: set[str] = set()
         while remaining:
@@ -252,6 +269,7 @@ class Queue:
             remaining.extend(task.spec.dependencies)
 
     def _insert_task(self, experiment_id: str, spec: TaskSpec) -> Task:
+        """Validate and insert a task inside a transaction, returning its record."""
         spec = TaskSpec.parse(asdict(spec))
         identity = uuid4().hex
         self._dependencies(experiment_id, identity, spec)
@@ -262,11 +280,13 @@ class Queue:
         return self.task(identity)
 
     def add(self, experiment_id: str, spec: TaskSpec) -> Task:
+        """Add a validated task to an existing experiment and return it."""
         with self.transaction():
             self.experiment(experiment_id)
             return self._insert_task(experiment_id, spec)
 
     def update(self, identity: str, spec: TaskSpec) -> None:
+        """Replace the specification of a queued task after validating its dependencies."""
         spec = TaskSpec.parse(asdict(spec))
         with self.transaction():
             task = self.task(identity)
@@ -279,6 +299,7 @@ class Queue:
             )
 
     def waiting(self, task: Task) -> str | None:
+        """Return the task's dependency or experiment blocker, if any."""
         if any(active.experiment_id == task.experiment_id for active in self.active()):
             return "Another task of this experiment is active."
         for dependency in task.spec.dependencies:
@@ -288,6 +309,7 @@ class Queue:
         return None
 
     def state(self, task: Task, state: str, reason: str | None = None) -> None:
+        """Update a task state and waiting reason if its observed attempt and state match."""
         if task.state == state and task.reason == reason:
             return
         self.db.execute(
@@ -296,6 +318,7 @@ class Queue:
         )
 
     def begin(self, task: Task) -> Task | None:
+        """Claim a still-eligible task and return the newly numbered dispatch attempt's task."""
         with self.transaction():
             current = self.task(task.id)
             if current != task or current.state != "queued" or self.waiting(current):
@@ -312,6 +335,7 @@ class Queue:
             return self.task(current.id)
 
     def attempt(self, task: Task) -> Attempt:
+        """Return the attempt record corresponding to the supplied task and number."""
         row = self.db.execute(
             "SELECT * FROM attempts WHERE task_id = ? AND number = ?", (task.id, task.number)
         ).fetchone()
@@ -331,6 +355,7 @@ class Queue:
         )
 
     def history(self, identity: str) -> list[Json]:
+        """Return an identified task's ordered attempt history with resource allocations."""
         self.task(identity)
         attempts = []
         for row in self.db.execute(
@@ -355,6 +380,7 @@ class Queue:
         return attempts
 
     def set_attempt(self, task: Task, **fields: str | int | float | None) -> None:
+        """Update allowed fields of the supplied task's attempt."""
         allowed = {
             "phase",
             "session",
@@ -375,6 +401,7 @@ class Queue:
         )
 
     def session(self, task: Task, session: Json) -> None:
+        """Persist a session on both an experiment and its current task attempt."""
         with self.transaction():
             self.db.execute(
                 "UPDATE experiments SET session = ? WHERE id = ?",
@@ -383,6 +410,7 @@ class Queue:
             self.set_attempt(task, session=dumps(session))
 
     def signal(self, identity: str, number: int, signal: str, message: str | None = None) -> None:
+        """Validate and record a signal for the specified active task attempt."""
         if signal not in ("complete", "fail", "block", "resume"):
             raise ValueError("Unknown task signal.")
         with self.transaction():
@@ -411,6 +439,7 @@ class Queue:
                 )
 
     def clear_signal(self, task: Task) -> bool:
+        """Clear the observed signal if it still matches, returning whether it changed."""
         changed = self.db.execute(
             "UPDATE tasks SET signal = NULL, message = NULL WHERE id = ? AND number = ? AND signal IS ?",
             (task.id, task.number, task.signal),
@@ -418,6 +447,7 @@ class Queue:
         return changed.rowcount == 1
 
     def cancel(self, identity: str) -> None:
+        """Cancel a queued or failed task, or signal an active attempt to stop."""
         with self.transaction():
             task = self.task(identity)
             if task.state in ("queued", "failed"):
@@ -431,6 +461,7 @@ class Queue:
                 raise ValueError("Only queued, active or failed tasks can be cancelled.")
 
     def retry(self, identity: str) -> None:
+        """Requeue a failed or cancelled task at the end of its priority group."""
         with self.transaction():
             task = self.task(identity)
             if task.state not in ("failed", "cancelled"):
@@ -442,12 +473,14 @@ class Queue:
             )
 
     def interrupt(self, task: Task, reason: str) -> None:
+        """Record a resource or execution interruption unless cancellation is already pending."""
         self.db.execute(
             "UPDATE tasks SET signal = 'interrupt', message = ? WHERE id = ? AND number = ? AND signal IS NOT 'cancel'",
             (reason, task.id, task.number),
         )
 
     def allocate_intent(self, task: Task, resource: str, definition: Json) -> Allocation:
+        """Record a durable reservation intent and return its allocation identity."""
         identity = f"{task.id}:{task.number}:{resource}"
         self.db.execute(
             "INSERT INTO allocations(id, task_id, number, resource, definition) VALUES (?, ?, ?, ?, ?)",
@@ -456,14 +489,17 @@ class Queue:
         return Allocation(identity, resource, definition, None)
 
     def handle(self, allocation: Allocation, handle: Json) -> None:
+        """Persist the provider's returned resource allocation handle."""
         self.db.execute(
             "UPDATE allocations SET handle = ? WHERE id = ?", (dumps(handle), allocation.id)
         )
 
     def released(self, allocation: Allocation) -> None:
+        """Mark the given allocation as released."""
         self.db.execute("UPDATE allocations SET released = 1 WHERE id = ?", (allocation.id,))
 
     def allocations(self, task: Task | None = None) -> list[Allocation]:
+        """Return unreleased allocations in reverse reservation order, optionally for one attempt."""
         query = "SELECT * FROM allocations WHERE released = 0"
         parameters: tuple[object, ...] = ()
         if task is not None:
@@ -477,6 +513,7 @@ class Queue:
         ]
 
     def finish(self, task: Task) -> None:
+        """Finalize an attempt after release and transition its task to the recorded outcome."""
         with self.transaction():
             current = self.task(task.id)
             attempt = self.attempt(current)
@@ -504,6 +541,7 @@ class Queue:
                 )
 
     def experiment_state(self, experiment_id: str) -> str:
+        """Derive an experiment's current state from its task states."""
         states = {task.state for task in self.tasks(experiment_id)}
         if states & set(ACTIVE):
             return "running"

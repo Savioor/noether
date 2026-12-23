@@ -21,7 +21,9 @@ class ResourceProvider(Protocol):
     def reserve(self, identity: str, requirement: Json) -> Json | None:
         """Reserve by durable identity and return a JSON handle, or None if unavailable."""
 
-    def health(self, identity: str, handle: Json) -> Health: ...
+    def health(self, identity: str, handle: Json) -> Health:
+        """Report whether the identified resource allocation is healthy, lost or unknown."""
+        ...
 
     def release(self, identity: str, handle: Json | None) -> None:
         """Idempotently release, including an interrupted reservation with no saved handle."""
@@ -36,12 +38,14 @@ class Settings:
 
 
 def noether_home() -> Path:
+    """Resolve the configured or default shared Noether state directory."""
     return (
         Path(os.environ.get("NOETHER_HOME", str(Path.home() / ".noether"))).expanduser().resolve()
     )
 
 
 def load_settings(home: Path) -> Settings:
+    """Read and validate global scheduler settings and resource provider definitions."""
     path = home / "config.toml"
     if not path.exists():
         return Settings()
@@ -76,6 +80,7 @@ def load_settings(home: Path) -> Settings:
 
 
 def load_provider(definition: Json) -> ResourceProvider:
+    """Import the named provider factory and instantiate it with its configuration."""
     path = definition["provider"]
     module, separator, name = path.partition(":")
     if not separator or not module or not name:
@@ -86,24 +91,29 @@ def load_provider(definition: Json) -> ResourceProvider:
 
 class Sessions:
     def __init__(self, queue: Queue, capacity: int) -> None:
+        """Initialize the built-in session resource using the queue and capacity."""
         self.queue = queue
         self.capacity = capacity
 
     def used(self) -> int:
+        """Count currently unreleased session slot allocations."""
         return sum(allocation.resource == "sessions" for allocation in self.queue.allocations())
 
     def available(self, requirement: Json) -> str | None:
+        """Return a waiting reason when the session pool has no available slot."""
         return None if self.used() < self.capacity else "No session slot available."
 
     def reserve(self, identity: str, requirement: Json) -> Json | None:
         # The durable allocation intent already counts towards capacity.
+        """Return a handle for the durable allocation intent if capacity permits."""
         return {"slot": identity} if self.used() <= self.capacity else None
 
     def health(self, identity: str, handle: Json) -> Health:
+        """Report a built-in session allocation as healthy."""
         return "healthy"
 
     def release(self, identity: str, handle: Json | None) -> None:
-        pass
+        """Release the logical capacity through the queue's allocation lifecycle."""
 
 
 class Resources:
@@ -113,6 +123,7 @@ class Resources:
         settings: Settings,
         loader: Callable[[Json], ResourceProvider] = load_provider,
     ) -> None:
+        """Initialize provider management with the queue, settings and provider loader."""
         self.queue = queue
         self.settings = settings
         self.loader = loader
@@ -120,15 +131,18 @@ class Resources:
         self.cache: dict[str, ResourceProvider] = {}
 
     def reload(self, settings: Settings) -> None:
+        """Apply updated settings and session capacity to future allocations."""
         self.settings = settings
         self.sessions.capacity = settings.sessions
 
     def definition(self, resource: str) -> Json | None:
+        """Return the registered definition for a resource, including built-in sessions."""
         if resource == "sessions":
             return {"builtin": "sessions"}
         return self.settings.providers.get(resource)
 
     def provider(self, resource: str, definition: Json) -> ResourceProvider:
+        """Return or initialize the provider for the given resource and configuration."""
         if resource == "sessions":
             return self.sessions
         key = dumps([resource, definition])
@@ -137,6 +151,7 @@ class Resources:
         return self.cache[key]
 
     def waiting(self, task: Task) -> str | None:
+        """Check all task requirements and return the first resource waiting reason."""
         allocations = self.queue.allocations()
         for resource, requirement in task.spec.requirements().items():
             definition = self.definition(resource)
@@ -155,6 +170,7 @@ class Resources:
         return None
 
     def reserve(self, task: Task) -> str | None:
+        """Record and reserve each requirement, returning a failure reason if any fails."""
         for resource, requirement in task.spec.requirements().items():
             definition = self.definition(resource)
             if definition is None:
@@ -174,6 +190,7 @@ class Resources:
         return None
 
     def health(self, task: Task) -> tuple[Health, str | None]:
+        """Check the task's allocations and return their aggregate health and reason."""
         uncertain = None
         for allocation in self.queue.allocations(task):
             if allocation.handle is None:
@@ -194,6 +211,7 @@ class Resources:
 
     def release(self, task: Task) -> str | None:
         # Reverse reservation order keeps the session slot until other resources are released.
+        """Release task allocations in reverse order, returning any failure reason."""
         for allocation in self.queue.allocations(task):
             try:
                 self.provider(allocation.resource, allocation.definition).release(
@@ -205,6 +223,7 @@ class Resources:
         return None
 
     def list(self) -> list[Json]:
+        """Return registered resource names, allocation counts and session capacity."""
         allocations = self.queue.allocations()
         names = dict.fromkeys(
             ("sessions", *self.settings.providers, *(item.resource for item in allocations))

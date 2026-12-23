@@ -15,17 +15,21 @@ from noether.scheduler import Scheduler
 
 class Clock:
     def __init__(self) -> None:
+        """Initialize a controllable clock at a fixed time."""
         self.now = 100.0
 
     def __call__(self) -> float:
+        """Return the simulated current time."""
         return self.now
 
     def advance(self, seconds: float = 30) -> None:
+        """Advance the simulated clock by the requested seconds."""
         self.now += seconds
 
 
 class FakeProvider:
     def __init__(self) -> None:
+        """Create a resource provider with controllable reservation and failure state."""
         self.enabled = True
         self.refuse = False
         self.release_fails = False
@@ -34,9 +38,11 @@ class FakeProvider:
         self.releases: list[tuple[str, Json | None]] = []
 
     def available(self, requirement: Json) -> str | None:
+        """Simulate resource availability based on capacity and enablement."""
         return None if self.enabled and not self.reserved else "Busy"
 
     def reserve(self, identity: str, requirement: Json) -> Json | None:
+        """Simulate a reservation and return its handle, or None when refused."""
         if self.refuse:
             return None
         handle = {"device": "test-device", "identity": identity}
@@ -44,9 +50,11 @@ class FakeProvider:
         return handle
 
     def health(self, identity: str, handle: Json) -> Health:
+        """Return the configured simulated allocation health."""
         return self.state
 
     def release(self, identity: str, handle: Json | None) -> None:
+        """Simulate release, recording the request and optionally failing."""
         if self.release_fails:
             raise RuntimeError("Release unavailable")
         self.releases.append((identity, handle))
@@ -54,6 +62,7 @@ class FakeProvider:
 
 
 def configured_provider(config: Json) -> FakeProvider:
+    """Create a fake provider from a resource configuration dictionary."""
     provider = FakeProvider()
     provider.enabled = config.get("enabled", True)
     return provider
@@ -61,6 +70,7 @@ def configured_provider(config: Json) -> FakeProvider:
 
 class FakeAgents:
     def __init__(self) -> None:
+        """Initialize a controllable agent runtime and action history."""
         self.states: dict[str, str] = {}
         self.prepared: list[str] = []
         self.prompts: list[tuple[str, str]] = []
@@ -69,31 +79,37 @@ class FakeAgents:
         self.start_fails = False
 
     def prepare(self, experiment: Experiment) -> Json:
+        """Create and return a simulated experiment session."""
         identity = f"pane-{len(self.prepared)}"
         self.prepared.append(experiment.id)
         self.states[identity] = "shell"
         return {"pane_id": identity, "terminal_id": f"terminal-{identity}"}
 
     def start(self, session: Json) -> None:
+        """Start a simulated session or raise the configured launch failure."""
         if self.start_fails:
             raise RuntimeError("Agent could not start")
         self.states[session["pane_id"]] = "idle"
 
     def status(self, session: Json) -> str:
+        """Return the current simulated state of the session."""
         return self.states.get(session["pane_id"], "gone")
 
     def prompt(self, session: Json, prompt: str) -> None:
+        """Record a delivered prompt and optionally move the simulated agent to working."""
         identity = session["pane_id"]
         self.prompts.append((identity, prompt))
         if self.work_on_prompt:
             self.states[identity] = "working"
 
     def interrupt(self, session: Json) -> None:
+        """Record the interruption of the simulated session."""
         self.interruptions.append(session["pane_id"])
 
 
 class SchedulerTest(unittest.TestCase):
     def setUp(self) -> None:
+        """Initialize an isolated persistent queue with simulated resources and agents."""
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
@@ -111,6 +127,7 @@ class SchedulerTest(unittest.TestCase):
         self.scheduler = Scheduler(self.queue, self.resources, self.agents, self.clock)
 
     def load_provider(self, definition: Json) -> FakeProvider:
+        """Return the fake provider selected by the supplied configuration."""
         return self.providers[definition["provider"]]
 
     def create(
@@ -121,6 +138,7 @@ class SchedulerTest(unittest.TestCase):
         resources: dict[str, Json] | None = None,
         outputs: list[str] | None = None,
     ) -> Task:
+        """Register a test experiment with the requested initial task and return the task."""
         project = self.root / f"project-{name}"
         project.mkdir()
         _, task = self.queue.register(
@@ -133,19 +151,23 @@ class SchedulerTest(unittest.TestCase):
         return task
 
     def current(self, task: Task) -> Task:
+        """Read a fresh task record from the queue."""
         return self.queue.task(task.id)
 
     def pane(self, task: Task) -> str:
+        """Return the session pane identity associated with the given task."""
         session = self.queue.experiment(task.experiment_id).session
         assert session is not None
         return str(session["pane_id"])
 
     def settle(self, task: Task, signal: str = "complete") -> None:
+        """Send a task signal and simulate its agent settling before a scheduler tick."""
         self.queue.signal(task.id, self.current(task).number, signal, "result")
         self.agents.states[self.pane(task)] = "idle"
         self.scheduler.tick()
 
     def test_priority_fifo_and_missing_provider_do_not_block_queue(self) -> None:
+        """Verify priority and FIFO order while skipping an unregistered resource."""
         missing = self.create("missing", priority=10, resources={"human": {}})
         low = self.create("low")
         high = self.create("high", priority=2)
@@ -161,6 +183,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.current(low).state, "running")
 
     def test_dependencies_and_one_active_task_per_experiment_reuse_session(self) -> None:
+        """Verify dependency ordering and reuse of one active session per experiment."""
         self.resources.reload(Settings(sessions=2, providers=self.definitions))
         first = self.create("first")
         independent = self.queue.add(first.experiment_id, TaskSpec("independent", "Work"))
@@ -181,6 +204,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(len(self.agents.prepared), 2)
 
     def test_partial_reservation_releases_gpu_and_session(self) -> None:
+        """Ensure partial reservation failure releases allocations and allows other work."""
         self.ram.refuse = True
         unavailable = self.create(
             "unavailable", resources={"gpu": {"count": 2}, "ram": {"gb": 128}}
@@ -197,6 +221,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertTrue(all(item["released"] for item in attempt["allocations"]))
 
     def test_completion_requires_signal_output_and_settled_execution(self) -> None:
+        """Require a completion signal, expected output and settled agent before finishing."""
         task = self.create("outputs", outputs=["result.txt"])
         self.scheduler.tick()
         self.queue.signal(task.id, 1, "complete", "done")
@@ -219,6 +244,7 @@ class SchedulerTest(unittest.TestCase):
             self.queue.signal(task.id, 1, "complete")
 
     def test_idle_reminders_limit_and_resume(self) -> None:
+        """Verify bounded idle reminders and resumption after a blocker."""
         self.agents.work_on_prompt = False
         task = self.create("idle")
         self.scheduler.tick()
@@ -243,6 +269,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.queue.attempt(self.current(task)).pings, 0)
 
     def test_blocked_agents_hold_resources_and_receive_no_pings(self) -> None:
+        """Keep resources reserved for blocked agents without sending idle reminders."""
         task = self.create("approval")
         self.scheduler.tick()
         self.agents.states[self.pane(task)] = "blocked"
@@ -263,6 +290,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.current(task).state, "running")
 
     def test_failed_dependency_requires_explicit_retry_and_rejects_stale_signal(self) -> None:
+        """Require retry after failure and reject signals from previous attempts."""
         task = self.create("fail")
         child = self.queue.add(
             task.experiment_id, TaskSpec("child", "Work", dependencies=[task.id])
@@ -285,6 +313,7 @@ class SchedulerTest(unittest.TestCase):
         )
 
     def test_graph_validation_and_queued_revision(self) -> None:
+        """Verify dependency graph validation and revisions of queued tasks."""
         task = self.create("graph")
         child = self.queue.add(
             task.experiment_id, TaskSpec("child", "Work", dependencies=[task.id])
@@ -305,6 +334,7 @@ class SchedulerTest(unittest.TestCase):
             )
 
     def test_abandoning_a_failed_task_preserves_its_attempt_and_allows_graph_revision(self) -> None:
+        """Preserve attempt history when abandoning a failed task and revising dependencies."""
         failed = self.create("failed")
         replacement = self.queue.add(
             failed.experiment_id, TaskSpec("replacement", "Work", dependencies=[failed.id])
@@ -321,6 +351,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.queue.history(failed.id)[0]["outcome"], "failed")
 
     def test_unknown_health_holds_allocations_and_loss_interrupts_then_requeues(self) -> None:
+        """Keep uncertain allocations and interrupt, release and requeue on confirmed loss."""
         task = self.create("gpu", resources={"gpu": {}})
         self.scheduler.tick()
         self.gpu.state = "unknown"
@@ -349,6 +380,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.resources.sessions.used(), 0)
 
     def test_restart_reconciles_live_and_lost_executions(self) -> None:
+        """Verify scheduler restart reconciles surviving and lost agent sessions."""
         task = self.create("restart")
         self.scheduler.tick()
         reopened = Queue(self.path)
@@ -369,6 +401,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertTrue(reopened.history(task.id)[0]["allocations"][0]["released"])
 
     def test_interrupted_reservation_is_released_by_identity_after_restart(self) -> None:
+        """Recover and release an interrupted reservation using its durable identity."""
         task = self.create("reservation", resources={"gpu": {}})
         dispatching = self.queue.begin(task)
         assert dispatching is not None
@@ -382,6 +415,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.queue.history(task.id)[0]["outcome"], "interrupted")
 
     def test_restart_after_uncertain_prompt_adopts_attempt_before_reminder(self) -> None:
+        """Adopt an uncertain prompt delivery on restart before sending idle reminders."""
         task = self.create("prompt-recovery")
         dispatching = self.queue.begin(task)
         assert dispatching is not None
@@ -401,6 +435,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.resources.sessions.used(), 1)
 
     def test_release_retry_survives_scheduler_restart(self) -> None:
+        """Verify an unfinished resource release is retried after restart."""
         task = self.create("release-recovery", resources={"gpu": {}})
         self.scheduler.tick()
         self.gpu.release_fails = True
@@ -422,6 +457,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertFalse(reopened.allocations())
 
     def test_agent_launch_failure_preserves_pane_and_requires_retry(self) -> None:
+        """Preserve the agent pane and require explicit retry after launch failure."""
         self.agents.start_fails = True
         task = self.create("launch-failure")
         self.scheduler.tick()
@@ -439,6 +475,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(len(self.agents.prepared), 1)
 
     def test_cancel_waits_for_running_attempt_to_stop(self) -> None:
+        """Retain allocations after cancellation until the active agent stops."""
         task = self.create("cancel")
         queued = self.create("queued")
         self.scheduler.tick()
@@ -456,6 +493,7 @@ class SchedulerTest(unittest.TestCase):
     def test_configuration_reload_registers_provider_and_changes_capacity_without_preemption(
         self,
     ) -> None:
+        """Reload providers and capacity without preempting live allocations."""
         self.resources.reload(Settings())
         gpu = self.create("gpu", resources={"gpu": {}})
         other = self.create("other")
@@ -475,6 +513,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.current(third).state, "running")
 
     def test_retry_uses_new_queue_position_and_preserves_previous_specification(self) -> None:
+        """Verify retries receive a new queue position and retain the previous specification."""
         first = self.create("first")
         self.scheduler.tick()
         self.settle(first, "fail")
@@ -489,6 +528,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.queue.history(first.id)[1]["spec"]["title"], "revised")
 
     def test_provider_configuration_changes_wait_for_old_allocation(self) -> None:
+        """Defer new provider configurations until previous allocations are released."""
         self.resources.reload(Settings(sessions=2, providers=self.definitions))
         first = self.create("old", resources={"gpu": {}})
         self.scheduler.tick()
@@ -503,6 +543,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.current(second).state, "running")
 
     def test_registered_python_provider_is_loaded_from_configuration(self) -> None:
+        """Verify a configured Python provider factory is imported and instantiated."""
         (self.root / "config.toml").write_text(
             '[scheduler]\nsessions = 0\n[resources.human]\nprovider = "test_scheduler:configured_provider"\n'
             "[resources.human.config]\nenabled = false\n",
@@ -516,6 +557,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(resources.waiting(task), "Resource human: Busy")
 
     def test_cli_and_scheduler_communicate_through_shared_database(self) -> None:
+        """Exercise CLI task creation and signals against the scheduler's persistent queue."""
         project = self.root / "cli-project"
         project.mkdir()
         (project / "noether.toml").write_text('[agent]\nkind = "opencode"\n', encoding="utf-8")

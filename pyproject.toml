@@ -7,7 +7,11 @@ name = "noether-research"
 version = "0.0.2"
 description = "A Herdr plugin for reproducible machine learning experiments"
 requires-python = ">=3.11"
-dependencies = ["filelock>=3.16", "python-dotenv>=1.0"]
+dependencies = [
+    "filelock>=3.16",
+    "python-dotenv>=1.0",
+    "typer>=0.16",
+]
 
 [project.scripts]
 noether = "noether.cli:main"
@@ -24,7 +28,7 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "UP", "B", "ANN", "C4", "C90", "SIM", "PIE", "RUF", "RET", "PL", "PERF"]
+select = ["E", "F", "W", "UP", "B", "ANN", "C4", "C90", "SIM", "PIE", "RUF", "RET", "PL", "PERF", "D102", "D103", "D105", "D107"]
 ignore = ["E501", "PLR2004"]
 
 [tool.ruff.lint.pylint]

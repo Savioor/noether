@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 def main() -> int:
+    """Check reference output artifacts and report success or failure as an exit code."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True, help="Experiment report path")
     args = parser.parse_args()

@@ -18,6 +18,8 @@ Ensure the installed `noether` executable and agent are on the PATH of the Herdr
 
 Copy `noether.toml` and `.env.example` into the root of the research repository (rename the latter to `.env`). Configure the agent and set the required provider credential in `.env`. For OpenRouter, use `OPENROUTER_API_KEY`. Keep `.env` ignored by Git; existing environment variables take precedence.
 
+Additional CLI options can be specified in the `[agent.agent_kwargs]` table or directly in `[agent]`. Option names use underscores or hyphens (for example, `max_turns = 3` becomes `--max-turns 3`). Strings and numbers supply values, `true` enables a flag, `false` omits it, and arrays repeat the option. Use options supported by the configured harness.
+
 From that exact directory:
 
 ```sh

@@ -21,6 +21,7 @@ DATED = re.compile(r"\d{4}-\d{2}-\d{2}-")
 
 
 def read_description(project: Path, value: str) -> str:
+    """Read a project-relative description file or inline text, rejecting empty descriptions."""
     path = project / value
     try:
         is_file = path.is_file()
@@ -35,6 +36,7 @@ def read_description(project: Path, value: str) -> str:
 
 
 def dated_name(name: str, *, generated: bool) -> str:
+    """Validate the slug and return it with an existing or current calendar date."""
     if not SLUG.fullmatch(name):
         raise ValueError(
             "Experiment names must use lowercase ASCII letters, digits and single hyphens."
@@ -42,6 +44,7 @@ def dated_name(name: str, *, generated: bool) -> str:
     if generated and len(name.split("-")) > 3:
         raise ValueError("The naming agent must return at most three words.")
     if DATED.match(name):
+        # Reject an invalid calendar date before accepting an already dated name.
         date.fromisoformat(name[:10])
         return name
     return f"{date.today().isoformat()}-{name}"
@@ -50,32 +53,34 @@ def dated_name(name: str, *, generated: bool) -> str:
 @dataclass(frozen=True)
 class Experiment:
     name: str
-    public: Path
-    private: Path
+    public_dir: Path
+    private_dir: Path
 
 
 def reserve(project: Path, name: str, *, generated: bool) -> Experiment:
+    """Reserve unique public and private experiment directories and return their paths."""
     public_root = project / "noether"
     private_root = project / ".noether"
     public_root.mkdir(exist_ok=True)
     private_root.mkdir(exist_ok=True)
     for number in itertools.count(1):
         candidate = name if number == 1 else f"{name}-{number}"
-        public = public_root / candidate
-        private = private_root / candidate
-        if not public.exists():
+        public_dir = public_root / candidate
+        private_dir = private_root / candidate
+        if not public_dir.exists():
             try:
-                private.mkdir()
+                private_dir.mkdir()
             except FileExistsError:
                 pass
             else:
-                return Experiment(candidate, public, private)
+                return Experiment(candidate, public_dir, private_dir)
         if not generated:
             raise ValueError(f"Experiment already exists: {name}")
     raise AssertionError("Experiment name allocation exhausted.")
 
 
 def research_prompt(name: str, description: str) -> str:
+    """Compose the shared research instructions for the named experiment and description."""
     return f"""You are the research agent for Noether experiment {name}.
 Work within the experiment's assigned task in the current research repository.
 The researcher can steer you through Herdr.
@@ -112,6 +117,7 @@ Continue within your assigned task unless a decision genuinely requires the rese
 
 
 def write_metadata(path: Path, metadata: Json) -> None:
+    """Merge metadata into a JSON file under a lock and replace it atomically."""
     with FileLock(str(path.with_suffix(".lock")), timeout=30):
         existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         existing.update(metadata)
@@ -127,6 +133,7 @@ def update_launch(
     session: Json | None = None,
     error: str | None = None,
 ) -> None:
+    """Record launch status, session and error details for an existing experiment."""
     path = experiment.project / ".noether" / experiment.name / "metadata.json"
     if path.exists():
         try:
@@ -150,6 +157,7 @@ def update_launch(
 def task_prompt(
     experiment: ExperimentRecord, task: Task, allocations: Json, dependencies: list[Task]
 ) -> str:
+    """Compose task instructions using the experiment, allocations and prerequisite results."""
     prerequisite_results = [
         {
             "id": item.id,
@@ -188,6 +196,7 @@ is required. Return control to Noether after signalling the outcome.
 def run(
     project: Path, name: str | None, description_arg: str, queue: Queue, *, priority: int = 0
 ) -> str:
+    """Create the experiment record, enqueue its initial task and return its dated name."""
     config = load_config(project)
     description = read_description(project, description_arg)
     generated = name is None
@@ -198,21 +207,21 @@ def run(
         raise ValueError("initial_task must be a configuration table.")
     resources = initial.get("resources", {})
     experiment = reserve(project, dated_name(slug, generated=generated), generated=generated)
-    metadata_path = experiment.private / "metadata.json"
+    metadata_path = experiment.private_dir / "metadata.json"
     write_metadata(
         metadata_path,
         {
             "name": experiment.name,
             "agent": config.kind,
-            "model": config.model,
+            "model": config.agent_kwargs.get("model"),
             "created_at": datetime.now().astimezone().isoformat(),
             "launch": "queued",
         },
     )
     try:
-        (experiment.private / "description.md").write_text(description, encoding="utf-8")
-        experiment.public.mkdir()
-        (experiment.public / "results").mkdir()
+        (experiment.private_dir / "description.md").write_text(description, encoding="utf-8")
+        experiment.public_dir.mkdir()
+        (experiment.public_dir / "results").mkdir()
         plan = f".noether/{experiment.name}/plan.md"
         spec = TaskSpec.parse(
             {

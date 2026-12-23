@@ -1,28 +1,25 @@
-"""Native agent configuration and short naming requests."""
+"""Configure and invoke research agent harnesses."""
 
-import json
 import os
 import subprocess
 import tomllib
-from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from noether.harnesses import Harness, HarnessError, claude, codex, opencode
 
-@dataclass(frozen=True)
-class AgentConfig:
-    kind: str
-    model: str | None = None
+HARNESSES = {harness.kind: harness for harness in (opencode.Harness, claude.Harness, codex.Harness)}
 
-    def command(self) -> list[str]:
-        args = [self.kind]
-        if self.model:
-            args.extend(["--model", self.model])
-        return args
+SLUG_PROMPT = (
+    "Generate a concise experiment name of one to three lowercase ASCII words, "
+    "joined by hyphens. Return only the name, with no date, markup or explanation. "
+    "Do not run tools or modify files. The following is the research description.\n\n"
+)
 
 
-def load_config(project: Path) -> AgentConfig:
+def load_config(project: Path) -> Harness:
+    """Load the project's configured harness and CLI keyword arguments."""
     config_path = project / "noether.toml"
     if not config_path.is_file():
         raise ValueError(f"Missing {config_path}. Run Noether from a configured research project.")
@@ -30,25 +27,26 @@ def load_config(project: Path) -> AgentConfig:
         config = tomllib.load(config_file).get("agent", {})
     if not isinstance(config, dict):
         raise ValueError("noether.toml requires an [agent] table.")
-    kind = config.get("kind")
-    model = config.get("model")
-    if kind not in ("opencode", "claude", "codex"):
+    kind = config.pop("kind", None)
+    if not isinstance(kind, str) or kind not in HARNESSES:
         raise ValueError("Set agent.kind to opencode, claude or codex in noether.toml.")
+    agent_kwargs = config.pop("agent_kwargs", {})
+    if not isinstance(agent_kwargs, dict):
+        raise ValueError("agent.agent_kwargs must be a configuration table.")
+    if config.keys() & agent_kwargs.keys():
+        raise ValueError("Duplicate agent arguments in noether.toml.")
+    kwargs = {**config, **agent_kwargs}
+    model = kwargs.get("model")
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise ValueError("agent.model must be a nonempty string when specified.")
-    return AgentConfig(kind=kind, model=model)
+    harness = HARNESSES[kind](kwargs)
+    harness.command()  # Validate arguments before starting an experiment.
+    return harness
 
 
-def generate_slug(project: Path, config: AgentConfig, description: str) -> str:
-    prompt = (
-        "Generate a concise experiment name of one to three lowercase ASCII words, "
-        "joined by hyphens. Return only the name, with no date, markup or explanation. "
-        "Do not run tools or modify files. The following is the research description.\n\n"
-        f"{description}"
-    )
-    load_dotenv(project / ".env", override=False)
-    command = config.command()
-    environment = os.environ.copy()
+def clear_herdr_config(environment: dict[str, str]) -> dict[str, str]:
+    """Return a copy of the environment without inherited Herdr session context."""
+    cleaned = environment.copy()
     for key in (
         "HERDR_PANE_ID",
         "HERDR_TAB_ID",
@@ -56,45 +54,43 @@ def generate_slug(project: Path, config: AgentConfig, description: str) -> str:
         "HERDR_SOCKET_PATH",
         "HERDR_ENV",
     ):
-        environment.pop(key, None)
-    if config.kind == "opencode":
-        command[1:1] = ["run", "--format", "json"]
-        environment["OPENCODE_PERMISSION"] = '{"*":"deny"}'
-        environment["OPENCODE_PURE"] = "true"
-    elif config.kind == "claude":
-        command[1:1] = ["-p", "--output-format", "text", "--tools", ""]
-    else:
-        command[1:1] = ["exec", "--sandbox", "read-only", "--skip-git-repo-check"]
-        command.append("-")
+        cleaned.pop(key, None)
+    return cleaned
 
-    result = subprocess.run(
-        command,
-        cwd=project,
-        env=environment,
-        input=prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=120,
-    )
-    if result.returncode:
-        raise RuntimeError(f"{config.kind} naming request failed (exit {result.returncode}).")
-    if config.kind == "opencode":
-        parts: list[str] = []
-        for line in result.stdout.splitlines():
-            event = json.loads(line)
-            if event.get("type") == "error":
-                raise RuntimeError("OpenCode reported an error during the naming request.")
-            if event.get("type") == "text":
-                parts.append(event["part"]["text"])
-        return "".join(parts).strip()
-    return result.stdout.strip()
+
+def run_simple_prompt(project: Path, harness: Harness, prompt: str) -> str:
+    """Run a single noninteractive prompt in the project and return its text response."""
+    load_dotenv(project / ".env", override=False)
+    environment = clear_herdr_config(dict(os.environ))
+    command = harness.simple_command(environment)
+    try:
+        result = subprocess.run(
+            command,
+            cwd=project,
+            env=environment,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise HarnessError(f"{harness.kind} prompt could not execute.") from error
+    failure = harness.get_error(result)
+    if failure is not None:
+        raise failure
+    return harness.get_output(result)
+
+
+def generate_slug(project: Path, harness: Harness, description: str) -> str:
+    """Request a short experiment name from the configured harness."""
+    return run_simple_prompt(project, harness, SLUG_PROMPT + description)
 
 
 def launch_agent(project: Path) -> None:
     """Load project credentials inside the pane, then become the configured agent."""
-    config = load_config(project)
+    harness = load_config(project)
     load_dotenv(project / ".env", override=False)
-    command = config.command()
+    command = harness.command()
     os.execvpe(command[0], command, os.environ)
